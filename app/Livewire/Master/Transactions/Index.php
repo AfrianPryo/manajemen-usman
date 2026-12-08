@@ -7,12 +7,16 @@ use App\Imports\TransactionsImport;
 use App\Models\AuditLog; // <-- 1. Import Model AuditLog
 use App\Models\FinanceCategory;
 use App\Models\FinanceTransaction;
+use App\Models\Product;
 use App\Models\Unit;
 use App\Models\User;
 use App\Notifications\SystemNotification;
 use App\Support\Concerns\SyncsAlertNotifications;
+use App\Services\FinanceTransactionInventoryService;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -59,6 +63,7 @@ class Index extends Component
     public $form_amount = null;
     public ?string $form_description = null;
     public $form_proof_file = null;
+    public array $form_sale_items = [];
 
     // Import Properties
     public bool $showImportModal = false;
@@ -105,8 +110,69 @@ class Index extends Component
     public function updatingEndDate(): void { $this->resetPage(); }
     public function updatingPerPage(): void { $this->resetPage(); }
 
-    public function updatedFormUnitId(): void { $this->form_finance_category_id = null; }
-    public function updatedFormType(): void { $this->form_finance_category_id = null; }
+    public function updatedFormUnitId(): void
+    {
+        $this->form_finance_category_id = null;
+
+        if (collect($this->form_sale_items)->contains(fn ($item) => filled($item['product_id'] ?? null))) {
+            $this->form_sale_items = [];
+            $this->form_amount = null;
+        }
+    }
+
+    public function updatedFormType(): void
+    {
+        $this->form_finance_category_id = null;
+
+        if ($this->form_type !== 'income') {
+            $this->form_sale_items = [];
+        }
+    }
+
+    public function updatedFormSaleItems(): void
+    {
+        $productIds = collect($this->form_sale_items)
+            ->pluck('product_id')
+            ->filter()
+            ->unique()
+            ->all();
+
+        if ($productIds === []) {
+            return;
+        }
+
+        $products = Product::query()
+            ->where('unit_id', $this->form_unit_id)
+            ->whereIn('id', $productIds)
+            ->get()
+            ->keyBy('id');
+
+        $this->form_amount = collect($this->form_sale_items)->sum(function ($item) use ($products) {
+            $product = $products->get((int) ($item['product_id'] ?? 0));
+            $quantity = (int) ($item['quantity'] ?? 0);
+
+            return $product && $quantity > 0 ? $product->selling_price * $quantity : 0;
+        }) ?: null;
+    }
+
+    public function addSaleItem(): void
+    {
+        if ($this->form_type === 'income') {
+            $this->form_sale_items[] = ['product_id' => '', 'quantity' => ''];
+        }
+    }
+
+    public function removeSaleItem(int $index): void
+    {
+        unset($this->form_sale_items[$index]);
+        $this->form_sale_items = array_values($this->form_sale_items);
+        $this->resetErrorBag('form_sale_items');
+        $this->updatedFormSaleItems();
+
+        if (collect($this->form_sale_items)->every(fn ($item) => blank($item['product_id'] ?? null))) {
+            $this->form_amount = null;
+        }
+    }
 
     // =========================================================================
     // NOTIFIKASI TRANSAKSI PENDING
@@ -238,6 +304,10 @@ class Index extends Component
         $this->form_status = $transaction->status ?? 'completed';
         $this->form_amount = $transaction->amount;
         $this->form_description = $transaction->description;
+        $this->form_sale_items = $transaction->items->map(fn ($item) => [
+            'product_id' => $item->product_id ?? '',
+            'quantity' => $item->quantity,
+        ])->all();
 
         $this->showCreateModal = true;
     }
@@ -253,14 +323,17 @@ class Index extends Component
         $this->reset([
             'isEditing', 'editingTransactionId', 'form_type', 'form_unit_id', 
             'form_finance_category_id', 'form_transaction_date', 'form_reference_no', 
-            'form_payment_method', 'form_status', 'form_amount', 'form_description', 'form_proof_file'
+            'form_payment_method', 'form_status', 'form_amount', 'form_description', 'form_proof_file',
+            'form_sale_items'
         ]);
         $this->resetValidation();
     }
 
     public function saveTransaction(): void
     {
-        $validated = $this->validate([
+        $this->resetErrorBag('form_sale_items');
+
+        $this->validate([
             'form_type' => 'required|in:income,expense',
             'form_unit_id' => 'required|exists:units,id',
             'form_finance_category_id' => [
@@ -289,15 +362,77 @@ class Index extends Component
             'form_reference_no' => 'nullable|string|max:50',
             'form_payment_method' => 'required|string',
             'form_status' => 'required|in:completed,pending,cancelled',
-            'form_amount' => 'required|numeric|min:1',
+            'form_amount' => 'nullable',
             'form_description' => 'nullable|string|max:500',
             'form_proof_file' => 'nullable|file|mimes:jpg,jpeg,png,pdf|max:2048',
+            'form_sale_items' => 'array',
+            'form_sale_items.*' => 'array',
+            'form_sale_items.*.product_id' => 'nullable|integer|exists:products,id',
+            'form_sale_items.*.quantity' => 'nullable|integer|min:1',
         ], [], [
             'form_unit_id' => 'Unit Usaha',
             'form_finance_category_id' => 'Kategori Transaksi',
             'form_transaction_date' => 'Tanggal Transaksi',
             'form_amount' => 'Jumlah Nominal',
         ]);
+
+        $saleItems = [];
+        $saleTotal = 0;
+
+        foreach ($this->form_sale_items as $index => $item) {
+            $productId = $item['product_id'] ?? null;
+            $quantity = $item['quantity'] ?? null;
+
+            if (blank($productId) && blank($quantity)) {
+                continue;
+            }
+
+            if (blank($productId) || blank($quantity)) {
+                $this->addError("form_sale_items.{$index}.product_id", 'Pilih produk dan isi jumlah yang terjual.');
+                continue;
+            }
+
+            if ($this->form_type !== 'income') {
+                $this->addError('form_sale_items', 'Produk hanya dapat ditambahkan pada transaksi pemasukan.');
+                continue;
+            }
+
+            $product = Product::query()
+                ->where('unit_id', $this->form_unit_id)
+                ->find($productId);
+
+            if (! $product) {
+                $this->addError("form_sale_items.{$index}.product_id", 'Produk tidak tersedia pada Unit Usaha ini.');
+                continue;
+            }
+
+            $quantity = (int) $quantity;
+            $unitPrice = (int) $product->selling_price;
+            $saleTotal += $unitPrice * $quantity;
+
+            $saleItems[] = [
+                'product_id' => $product->id,
+                'product_name' => $product->name,
+                'quantity' => $quantity,
+                'unit_price' => $unitPrice,
+            ];
+        }
+
+        if ($this->getErrorBag()->has('form_sale_items')) {
+            return;
+        }
+
+        if ($saleItems !== []) {
+            if ($saleTotal < 1) {
+                $this->addError('form_sale_items', 'Total penjualan produk harus lebih dari Rp 0.');
+                return;
+            }
+
+            $this->form_amount = $saleTotal;
+            $this->validate(['form_amount' => 'required|numeric|min:1']);
+        } else {
+            $this->validate(['form_amount' => 'required|numeric|min:1']);
+        }
 
         $data = [
             'unit_id' => $this->form_unit_id,
@@ -312,47 +447,63 @@ class Index extends Component
             'transaction_date' => $this->form_transaction_date,
         ];
 
-        if ($this->isEditing) {
-            $transaction = FinanceTransaction::findOrFail($this->editingTransactionId);
-            $oldValues = $transaction->getAttributes();
-
-            if ($this->form_proof_file) {
-                if ($transaction->proof_file && Storage::disk('public')->exists($transaction->proof_file)) {
-                    Storage::disk('public')->delete($transaction->proof_file);
-                }
-                $data['proof_file'] = $this->form_proof_file->store('proofs', 'public');
-            }
-
-            $transaction->update($data);
-
-            // Audit Log: Edit Transaksi
-            AuditLog::record(
-                event: 'TRANSACTION_UPDATED',
-                identifier: $transaction->reference_no,
-                description: "Admin memperbarui data transaksi No. Ref: {$transaction->reference_no}",
-                oldValues: $oldValues,
-                newValues: $transaction->getAttributes()
-            );
-
-            session()->flash('message', 'Transaksi berhasil diperbarui.');
-        } else {
-            if ($this->form_proof_file) {
-                $data['proof_file'] = $this->form_proof_file->store('proofs', 'public');
-            }
-
-            $transaction = FinanceTransaction::create($data);
-
-            // Audit Log: Transaksi Baru
-            $typeText = $transaction->type === 'income' ? 'Pemasukan' : 'Pengeluaran';
-            AuditLog::record(
-                event: 'TRANSACTION_CREATED',
-                identifier: $transaction->reference_no,
-                description: "Admin mencatat transaksi {$typeText} baru: No. Ref {$transaction->reference_no} sebesar Rp " . number_format($transaction->amount, 0, ',', '.'),
-                newValues: $transaction->getAttributes()
-            );
-
-            session()->flash('message', 'Transaksi baru berhasil dicatat.');
+        if ($this->form_proof_file) {
+            $data['proof_file'] = $this->form_proof_file->store('proofs', 'public');
         }
+
+        $previousProof = null;
+        $wasEditing = $this->isEditing;
+        try {
+            $transaction = DB::transaction(function () use ($data, $saleItems, &$previousProof) {
+                $inventory = app(FinanceTransactionInventoryService::class);
+
+                if ($this->isEditing) {
+                    $transaction = FinanceTransaction::findOrFail($this->editingTransactionId);
+                    $previousStatus = $transaction->status;
+                    $previousType = $transaction->type;
+                    $oldValues = $transaction->getAttributes();
+                    $previousProof = $transaction->proof_file;
+
+                    $transaction->update($data);
+                    $inventory->sync($transaction, $saleItems, $previousStatus, $previousType);
+
+                    AuditLog::record(
+                        event: 'TRANSACTION_UPDATED',
+                        identifier: $transaction->reference_no,
+                        description: "Admin memperbarui data transaksi No. Ref: {$transaction->reference_no}",
+                        oldValues: $oldValues,
+                        newValues: $transaction->getAttributes()
+                    );
+
+                    return $transaction;
+                }
+
+                $transaction = FinanceTransaction::create($data);
+                $inventory->sync($transaction, $saleItems, null, null);
+
+                $typeText = $transaction->type === 'income' ? 'Pemasukan' : 'Pengeluaran';
+                AuditLog::record(
+                    event: 'TRANSACTION_CREATED',
+                    identifier: $transaction->reference_no,
+                    description: "Admin mencatat transaksi {$typeText} baru: No. Ref {$transaction->reference_no} sebesar Rp " . number_format($transaction->amount, 0, ',', '.'),
+                    newValues: $transaction->getAttributes()
+                );
+
+                return $transaction;
+            });
+        } catch (ValidationException $exception) {
+            if ($this->form_proof_file && isset($data['proof_file'])) {
+                Storage::disk('public')->delete($data['proof_file']);
+            }
+
+            throw $exception;
+        }
+
+        if ($this->form_proof_file && $previousProof && Storage::disk('public')->exists($previousProof)) {
+            Storage::disk('public')->delete($previousProof);
+        }
+
+        session()->flash('message', $wasEditing ? 'Transaksi berhasil diperbarui.' : 'Transaksi baru berhasil dicatat.');
 
         // Sinkronisasi notifikasi status pending
         $this->syncTransactionNotification($transaction);
@@ -511,7 +662,7 @@ class Index extends Component
     {
         $this->resetValidation();
         $this->reset(['proofFile']);
-        $this->selectedTransaction = FinanceTransaction::with(['unit', 'category', 'user'])->find($id);
+        $this->selectedTransaction = FinanceTransaction::with(['unit', 'category', 'user', 'items'])->find($id);
         $this->showDetailModal = true;
     }
 
@@ -606,7 +757,18 @@ class Index extends Component
                 Storage::disk('public')->delete($transaction->proof_file);
             }
 
-            $transaction->delete();
+            DB::transaction(function () use ($transaction) {
+                app(FinanceTransactionInventoryService::class)->sync(
+                    $transaction,
+                    [],
+                    $transaction->status,
+                    $transaction->type,
+                    'cancelled',
+                    $transaction->type,
+                );
+
+                $transaction->delete();
+            });
         }
 
         $this->selectedRows = [];
@@ -620,22 +782,46 @@ class Index extends Component
 
         $transactions = FinanceTransaction::whereIn('id', $this->selectedRows)->get();
 
+        try {
+            DB::transaction(function () use ($transactions, $status) {
+                foreach ($transactions as $transaction) {
+                    $oldStatus = $transaction->status;
+                    $oldType = $transaction->type;
+
+                    if ($oldStatus === $status) {
+                        continue;
+                    }
+
+                    $items = $transaction->items->map(fn ($item) => [
+                        'product_id' => $item->product_id,
+                        'product_name' => $item->product_name,
+                        'quantity' => $item->quantity,
+                        'unit_price' => $item->unit_price,
+                    ])->all();
+
+                    $transaction->update(['status' => $status]);
+                    app(FinanceTransactionInventoryService::class)->sync(
+                        $transaction,
+                        $items,
+                        $oldStatus,
+                        $oldType,
+                    );
+
+                    AuditLog::record(
+                        event: 'TRANSACTION_STATUS_UPDATED',
+                        identifier: $transaction->reference_no,
+                        description: "Admin mengubah status transaksi {$transaction->reference_no} dari '{$oldStatus}' menjadi '{$status}'",
+                        oldValues: ['status' => $oldStatus],
+                        newValues: ['status' => $status]
+                    );
+                }
+            });
+        } catch (ValidationException $exception) {
+            session()->flash('error', $exception->errors()['form_sale_items'][0] ?? 'Stok tidak mencukupi untuk menyelesaikan transaksi.');
+            return;
+        }
+
         foreach ($transactions as $transaction) {
-            $oldStatus = $transaction->status;
-            
-            if ($oldStatus !== $status) {
-                $transaction->update(['status' => $status]);
-
-                // Audit Log: Update Status Massal
-                AuditLog::record(
-                    event: 'TRANSACTION_STATUS_UPDATED',
-                    identifier: $transaction->reference_no,
-                    description: "Admin mengubah status transaksi {$transaction->reference_no} dari '{$oldStatus}' menjadi '{$status}'",
-                    oldValues: ['status' => $oldStatus],
-                    newValues: ['status' => $status]
-                );
-            }
-
             // Sinkronisasi notifikasi (baik status berubah maupun tidak, aman untuk dijalankan)
             $this->syncTransactionNotification($transaction);
         }
@@ -743,7 +929,7 @@ class Index extends Component
 
     private function getTransactionsQuery()
     {
-        return FinanceTransaction::with(['unit', 'category', 'user'])
+        return FinanceTransaction::with(['unit', 'category', 'user', 'items'])
             ->when($this->search, function ($q) {
                 $q->where(function ($sub) {
                     $sub->where('description', 'like', "%{$this->search}%")
@@ -814,9 +1000,12 @@ class Index extends Component
                 ->orderBy('name')
                 ->get()
             : collect();
+        $products = $this->form_unit_id
+            ? Product::where('unit_id', $this->form_unit_id)->orderBy('name')->get()
+            : collect();
 
         return view('livewire.master.transactions.index', compact(
-            'transactions', 'totalIncome', 'totalExpense', 'netBalance', 'pendingCount', 'categories'
+            'transactions', 'totalIncome', 'totalExpense', 'netBalance', 'pendingCount', 'categories', 'products'
         ))->with('units', Unit::orderBy('name')->get());
     }
 }

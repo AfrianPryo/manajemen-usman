@@ -651,7 +651,7 @@
                     @if ($tutorialUrl)
                         <a wire:navigate href="{{ $tutorialUrl }}" data-tour="tutorial-link"
                            x-data="{ seen: true }"
-                           x-init="try { seen = localStorage.getItem('usman-tutorial-seen') === '1'; } catch (e) {}; if (@js($tutorialActive)) { try { localStorage.setItem('usman-tutorial-seen', '1'); } catch (e) {}; seen = true; }"
+                           x-init="(() => { try { seen = localStorage.getItem('usman-tutorial-seen') === '1'; } catch (e) {} if (@js($tutorialActive)) { try { localStorage.setItem('usman-tutorial-seen', '1'); } catch (e) {} seen = true; } })()"
                            title="Tutorial video panduan"
                            class="relative inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg transition-colors focus:outline-none {{ $tutorialActive ? 'text-blue-900 dark:text-sky-300 bg-blue-100 dark:bg-blue-950/60' : 'text-blue-900 dark:text-sky-300 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70' }}">
                             <x-heroicon-o-play-circle class="w-4 h-4" />

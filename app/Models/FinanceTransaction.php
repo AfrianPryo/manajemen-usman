@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class FinanceTransaction extends Model
 {
@@ -31,7 +32,7 @@ class FinanceTransaction extends Model
             'amount' => 'decimal:2',
         ];
     }
-    
+
     public function unit(): BelongsTo
     {
         return $this->belongsTo(Unit::class);
@@ -45,5 +46,10 @@ class FinanceTransaction extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    public function items(): HasMany
+    {
+        return $this->hasMany(FinanceTransactionItem::class);
     }
 }

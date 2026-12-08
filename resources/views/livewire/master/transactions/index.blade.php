@@ -5,6 +5,9 @@
     @if (session()->has('message'))
         <div wire:key="toast-message-{{ md5(session('message')) }}" x-data x-init="$store.toast.push('success', @js(session('message')))"></div>
     @endif
+    @if (session()->has('error'))
+        <div wire:key="toast-error-{{ md5(session('error')) }}" x-data x-init="$store.toast.push('error', @js(session('error')))"></div>
+    @endif
 
     {{-- ================= HEADER & QUICK ACTIONS ================= --}}
     <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3 bg-white dark:bg-slate-800 p-4 rounded-sm border border-neutral-100 dark:border-slate-700 shadow-sm shadow-black/[0.02]">
@@ -227,6 +230,15 @@
                                 <div class="text-[11px] text-neutral-400">
                                     {{ $tr->category->name ?? 'Umum' }}
                                 </div>
+                                @if($tr->items->isNotEmpty())
+                                    <div class="mt-1 space-y-0.5">
+                                        @foreach($tr->items as $item)
+                                            <div class="text-[11px] text-[#0d3b74] dark:text-blue-300">
+                                                {{ $item->product_name }} <span class="text-neutral-400">× {{ number_format($item->quantity) }}</span>
+                                            </div>
+                                        @endforeach
+                                    </div>
+                                @endif
                             </td>
                             <td class="px-5 py-3.5 whitespace-nowrap text-xs text-neutral-600 dark:text-neutral-300 uppercase font-mono">
                                 {{ $tr->payment_method ?? 'TUNAI' }}
@@ -377,12 +389,67 @@
                         </div>
                     </div>
 
+                    @if($form_type === 'income')
+                        <div class="rounded-sm border border-neutral-200 dark:border-slate-700 p-3.5 space-y-3">
+                            <div class="flex items-start justify-between gap-3">
+                                <div>
+                                    <h4 class="text-xs font-semibold text-neutral-800 dark:text-neutral-100">Produk terjual <span class="font-normal text-neutral-400">(opsional)</span></h4>
+                                    <p class="mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">Stok berkurang otomatis setelah transaksi berstatus Selesai.</p>
+                                </div>
+                                <button type="button" wire:click="addSaleItem" class="inline-flex shrink-0 items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#0d3b74] dark:text-blue-300 border border-neutral-200 dark:border-slate-600 rounded-sm hover:bg-neutral-50 dark:hover:bg-slate-700 transition-colors cursor-pointer">
+                                    <x-heroicon-o-plus class="w-3.5 h-3.5" stroke-width="2.5" />
+                                    Tambah produk
+                                </button>
+                            </div>
+
+                            @if($products->isEmpty())
+                                <p class="text-[11px] text-neutral-500 dark:text-neutral-400">Belum ada produk di Unit Usaha ini. Tambahkan produk melalui halaman Inventaris terlebih dahulu.</p>
+                            @endif
+
+                            @foreach($form_sale_items as $index => $item)
+                                @php
+                                    $saleProduct = $products->firstWhere('id', (int) ($item['product_id'] ?? 0));
+                                @endphp
+                                <div wire:key="sale-item-{{ $index }}" class="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_7rem_auto] gap-2 items-start">
+                                    <div>
+                                        <select wire:model.live="form_sale_items.{{ $index }}.product_id" class="@error('form_sale_items.' . $index . '.product_id') !border-rose-400 @enderror w-full px-3 py-2 border rounded-sm text-xs bg-white dark:bg-slate-900 border-neutral-200 dark:border-slate-700 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/10 focus:border-blue-400 cursor-pointer">
+                                            <option value="">Pilih produk</option>
+                                            @foreach($products as $product)
+                                                <option value="{{ $product->id }}">{{ $product->name }} ({{ $product->code }}) · stok {{ number_format($product->stock) }} {{ $product->unit_type }}</option>
+                                            @endforeach
+                                        </select>
+                                        @if($saleProduct)
+                                            <p class="mt-1 text-[10px] text-neutral-400">Harga jual: Rp {{ number_format($saleProduct->selling_price, 0, ',', '.') }} / {{ $saleProduct->unit_type }}</p>
+                                        @endif
+                                        @error('form_sale_items.' . $index . '.product_id') <x-form-error :message="$message" :field="'form_sale_items'" /> @enderror
+                                    </div>
+                                    <div>
+                                        <input type="number" min="1" step="1" wire:model.live="form_sale_items.{{ $index }}.quantity" placeholder="Jumlah"
+                                            class="@error('form_sale_items.' . $index . '.quantity') !border-rose-400 @enderror w-full px-3 py-2 border rounded-sm text-xs bg-white dark:bg-slate-900 border-neutral-200 dark:border-slate-700 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/10 focus:border-blue-400">
+                                        @error('form_sale_items.' . $index . '.quantity') <x-form-error :message="$message" :field="'form_sale_items'" /> @enderror
+                                    </div>
+                                    <button type="button" wire:click="removeSaleItem({{ $index }})" class="p-2 text-neutral-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-sm transition-colors cursor-pointer" aria-label="Hapus produk">
+                                        <x-heroicon-o-trash class="w-4 h-4" stroke-width="2" />
+                                    </button>
+                                </div>
+                            @endforeach
+
+                            @error('form_sale_items') <x-form-error :message="$message" :field="'form_sale_items'" /> @enderror
+                        </div>
+                    @endif
+
                     {{-- Row 2: Nominal & Tanggal --}}
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <div>
                             <label class="block text-xs font-medium text-neutral-600 dark:text-neutral-300 mb-1">Jumlah Nominal (Rp) <span class="text-red-500">*</span></label>
-                            <input type="text" inputmode="decimal" wire:model="form_amount" oninput="onlyDecimal(event)" placeholder="0"
-                                class="@error('form_amount') !border-rose-400 !focus:border-rose-500 !focus:ring-rose-500/10 @enderror w-full px-3 py-2.5 border rounded-sm text-sm font-semibold bg-white dark:bg-slate-900 border-neutral-200 dark:border-slate-700 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/10 focus:border-blue-400" aria-invalid="@error('form_amount') true @else false @enderror" aria-required="true">
+                            @php
+                                $hasSaleItems = collect($form_sale_items)->contains(fn ($item) => filled($item['product_id'] ?? null));
+                            @endphp
+                            <input type="text" inputmode="decimal" wire:model="form_amount" oninput="onlyDecimal(event)" placeholder="0" @if($hasSaleItems) readonly @endif
+                                class="@error('form_amount') !border-rose-400 !focus:border-rose-500 !focus:ring-rose-500/10 @enderror w-full px-3 py-2.5 border rounded-sm text-sm font-semibold {{ $hasSaleItems ? 'bg-neutral-100 dark:bg-slate-800/60 text-neutral-500 dark:text-neutral-400 cursor-not-allowed' : 'bg-white dark:bg-slate-900 dark:text-white' }} border-neutral-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/10 focus:border-blue-400" aria-invalid="@error('form_amount') true @else false @enderror" aria-required="true">
+                            @if($hasSaleItems)
+                                <p class="mt-1 text-[10px] text-neutral-400">Dihitung dari harga jual dan jumlah produk.</p>
+                            @endif
                             @error('form_amount') <x-form-error :message="$message" :field="'form_amount'" /> @enderror
                         </div>
 
@@ -757,6 +824,20 @@
                             <p class="font-semibold text-neutral-800 dark:text-neutral-200 uppercase mt-0.5">{{ $selectedTransaction->payment_method ?? 'TUNAI' }}</p>
                         </div>
                     </div>
+
+                    @if($selectedTransaction->items->isNotEmpty())
+                        <div class="pb-3 border-b border-neutral-100 dark:border-slate-700">
+                            <span class="text-neutral-400">Produk terjual:</span>
+                            <div class="mt-1.5 space-y-1">
+                                @foreach($selectedTransaction->items as $item)
+                                    <div class="flex justify-between gap-3 text-neutral-700 dark:text-neutral-300">
+                                        <span>{{ $item->product_name }} × {{ number_format($item->quantity) }}</span>
+                                        <span class="whitespace-nowrap">Rp {{ number_format($item->unit_price * $item->quantity, 0, ',', '.') }}</span>
+                                    </div>
+                                @endforeach
+                            </div>
+                        </div>
+                    @endif
 
                     <div>
                         <span class="text-neutral-400">Deskripsi / Catatan:</span>
